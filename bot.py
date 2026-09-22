@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -57,6 +58,12 @@ STREAM_URL_TTL = 600
 # Lunghezza massima di un messaggio Discord.
 MESSAGE_LIMIT = 2000
 
+# Quante voci del mix YouTube leggere per l'autoplay.
+AUTOPLAY_MIX_SIZE = 25
+
+# Quanti video già suonati l'autoplay evita di ripetere.
+AUTOPLAY_HISTORY = 100
+
 
 # ============================================================
 # Bot
@@ -107,6 +114,8 @@ class Track:
     requester: discord.Member
     stream_url: Optional[str] = None
     stream_expires: float = 0.0
+    video_id: Optional[str] = None
+    autoplay: bool = False
 
 
     def cached_stream_url(self) -> Optional[str]:
@@ -256,7 +265,89 @@ def resolve_query(query: str) -> dict:
         "webpage_url": webpage_url,
         "duration": info.get("duration"),
         "stream_url": stream_url,
+        "id": youtube_id(info),
     }
+
+
+def youtube_id(info: dict) -> Optional[str]:
+    """
+    ID del video se viene da YouTube, altrimenti None.
+    Le voci "flat" usano ie_key, le estrazioni complete
+    extractor_key.
+    """
+
+    extractor = (
+        info.get("ie_key")
+        or info.get("extractor_key")
+    )
+
+    if extractor != "Youtube":
+        return None
+
+    return info.get("id")
+
+
+def find_related(
+    video_id: str,
+    exclude: set[str],
+) -> Optional[dict]:
+    """
+    Trova il prossimo video come fa l'autoplay di YouTube,
+    leggendo il mix generato a partire dal video (list=RD).
+
+    Il mix non ha fine: vanno sempre limitate le voci
+    e usata la lettura "flat".
+    """
+
+    options = YTDLP_OPTIONS.copy()
+    options["noplaylist"] = False
+    options["extract_flat"] = "in_playlist"
+    options["playlistend"] = AUTOPLAY_MIX_SIZE
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(
+            f"https://www.youtube.com/watch"
+            f"?v={video_id}&list=RD{video_id}",
+            download=False,
+        )
+
+    if not info:
+        return None
+
+    for entry in info.get("entries") or []:
+
+        if not entry:
+            continue
+
+        entry_id = youtube_id(entry)
+
+        # Il mix comincia dal video stesso.
+        if (
+            not entry_id
+            or entry_id == video_id
+            or entry_id in exclude
+        ):
+            continue
+
+        webpage_url = (
+            entry.get("webpage_url")
+            or entry.get("url")
+        )
+
+        if not webpage_url:
+            continue
+
+        return {
+            "title": entry.get(
+                "title",
+                "Titolo sconosciuto",
+            ),
+            "webpage_url": webpage_url,
+            "duration": entry.get("duration"),
+            "id": entry_id,
+        }
+
+    return None
 
 
 def format_duration(seconds: Optional[int]) -> str:
@@ -343,6 +434,19 @@ class MusicPlayer:
         self.idle_task: Optional[
             asyncio.Task
         ] = None
+
+        # A fine coda suona un video correlato all'ultimo.
+        self.autoplay = True
+
+        # Ultima traccia partita: è il seme dell'autoplay.
+        self.last_track: Optional[
+            Track
+        ] = None
+
+        # Video già suonati, da non ripetere.
+        self.history: deque[str] = deque(
+            maxlen=AUTOPLAY_HISTORY
+        )
 
 
     @property
@@ -436,6 +540,18 @@ class MusicPlayer:
 
                 if not self.queue:
                     self.current = None
+
+                    related = await self.next_autoplay()
+
+                    # Se nel frattempo /play ha riempito
+                    # la coda, il correlato non serve.
+                    if (
+                        related is not None
+                        and not self.queue
+                    ):
+                        self.queue.append(related)
+
+                if not self.queue:
 
                     print(
                         f"[{self.guild.name}] "
@@ -541,6 +657,13 @@ class MusicPlayer:
                         after=after,
                     )
 
+                    self.last_track = track
+
+                    if track.video_id:
+                        self.history.append(
+                            track.video_id
+                        )
+
                     print(
                         f"[{self.guild.name}] "
                         f"▶ {track.title} "
@@ -561,6 +684,66 @@ class MusicPlayer:
                     self.current = None
 
                     continue
+
+
+    async def next_autoplay(self) -> Optional[Track]:
+        """
+        Cerca il video correlato all'ultima traccia suonata.
+        Restituisce None se l'autoplay è spento o non trova
+        niente di nuovo.
+        """
+
+        seed = self.last_track
+
+        if (
+            not self.autoplay
+            or seed is None
+            or seed.video_id is None
+        ):
+            return None
+
+        print(
+            f"[{self.guild.name}] "
+            f"Autoplay dopo: {seed.title}"
+        )
+
+        loop = asyncio.get_running_loop()
+
+        try:
+
+            info = await loop.run_in_executor(
+                None,
+                find_related,
+                seed.video_id,
+                set(self.history),
+            )
+
+        except Exception as error:
+
+            print(
+                f"[{self.guild.name}] "
+                f"Errore autoplay: {error}"
+            )
+
+            return None
+
+        # /stop, /leave o /autoplay off
+        # arrivati durante la ricerca.
+        if (
+            info is None
+            or not self.autoplay
+            or self.last_track is not seed
+        ):
+            return None
+
+        return Track(
+            title=info["title"],
+            webpage_url=info["webpage_url"],
+            duration=info.get("duration"),
+            requester=self.guild.me,
+            video_id=info["id"],
+            autoplay=True,
+        )
 
 
     def skip(self) -> bool:
@@ -593,6 +776,10 @@ class MusicPlayer:
 
         self.current = None
 
+        # Senza seme l'autoplay non riparte
+        # quando la traccia fermata termina.
+        self.last_track = None
+
         voice = self.voice
 
         if voice and (
@@ -610,6 +797,10 @@ class MusicPlayer:
         self.queue.clear()
 
         self.current = None
+
+        self.last_track = None
+
+        self.history.clear()
 
         self.cancel_idle_timer()
 
@@ -958,6 +1149,7 @@ async def play(
                 time.monotonic()
                 + STREAM_URL_TTL
             ),
+            video_id=info["id"],
         )
 
 
@@ -1269,13 +1461,80 @@ async def nowplaying(
         return
 
 
+    if player.current.autoplay:
+        origin = "🔁 Autoplay"
+    else:
+        origin = (
+            f"Richiesta da: "
+            f"{player.current.requester.mention}"
+        )
+
+
     await interaction.response.send_message(
         f"🎵 **{player.current.title}**\n"
         f"Durata: "
         f"`{format_duration(player.current.duration)}`\n"
-        f"Richiesta da: "
-        f"{player.current.requester.mention}"
+        f"{origin}"
     )
+
+
+# ============================================================
+# /autoplay
+# ============================================================
+
+@bot.tree.command(
+    name="autoplay",
+    description="A fine coda suona un video correlato, come YouTube.",
+)
+@app_commands.guild_only()
+@app_commands.describe(
+    attivo="Lascia vuoto per invertire lo stato attuale",
+)
+async def autoplay(
+    interaction: discord.Interaction,
+    attivo: Optional[bool] = None,
+):
+
+    player = get_player(
+        interaction.guild
+    )
+
+
+    if player.voice and player.voice.is_connected():
+
+        error = same_channel_error(
+            interaction,
+            player,
+        )
+
+        if error:
+
+            await interaction.response.send_message(
+                error,
+                ephemeral=True,
+            )
+
+            return
+
+
+    if attivo is None:
+        attivo = not player.autoplay
+
+    player.autoplay = attivo
+
+
+    if attivo:
+
+        await interaction.response.send_message(
+            "🔁 Autoplay attivato: a fine coda "
+            "parte un video correlato."
+        )
+
+    else:
+
+        await interaction.response.send_message(
+            "Autoplay disattivato."
+        )
 
 
 # ============================================================
