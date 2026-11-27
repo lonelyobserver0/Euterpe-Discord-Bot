@@ -1,5 +1,21 @@
+# Ambiente Python
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
 
+# Segreti: token del bot e cookie di YouTube
 .env
+.env.*
+!.env.example
+cookies.txt
+*.cookies
+
+# Editor e sistema
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Log
+*.log
